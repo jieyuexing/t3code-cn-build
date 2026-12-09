@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: "jieyuexing/t3code-cn commit to build (40-character SHA, must equal origin/main to publish)"
+        description: "jieyuexing/t3code-cn commit to build (40-character SHA, must equal its origin/main to publish)"
         required: true
       nightly_tag:
         description: "Upstream nightly tag merged into that commit, e.g. v0.1.4-nightly.20261027.3770"
         required: true
       publish:
-        description: "Publish the cn-v<version> Release on jieyuexing/t3code-cn (off = publisher dry run)"
+        description: "Publish the cn-v<version> Release on this repository (off = publisher dry run)"
         type: boolean
         default: false
 
@@ -28,6 +28,9 @@ defaults:
 env:
   COMMIT: ${{ inputs.commit }}
   TAG: ${{ inputs.nightly_tag }}
+  # The fork is private. Its read token (secret T3CODE_ZH_RELEASE_TOKEN) reaches git only through
+  # this helper, and only in steps that set SOURCE_TOKEN; those steps run no dependency code.
+  SOURCE_HELPER: '!f() { test "$1" = get || return 0; printf "username=x-access-token\npassword=%s\n" "$SOURCE_TOKEN"; }; f'
 
 jobs:
   dmg:
@@ -35,41 +38,50 @@ jobs:
     timeout-minutes: 60
     steps:
       # With publish on, stop before building when the publisher would refuse anyway: the commit is
-      # not origin/main, or cn-vV is already published or tagged on another commit. Drafts stay
-      # invisible to this read-only token, so a resumable draft still reaches the publisher.
+      # not the fork's main, or cn-vV is already published or tagged here. A draft creates no tag
+      # and stays invisible to this read-only token, so a resumable draft still reaches the publisher.
       - &validate
         name: Validate inputs
         env:
           PUBLISH: ${{ inputs.publish }}
           GH_TOKEN: ${{ github.token }}
+          SOURCE_TOKEN: ${{ secrets.T3CODE_ZH_RELEASE_TOKEN }}
         run: |
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a 40-character SHA"; exit 1; }
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]] || { echo "::error::nightly_tag must look like v0.1.4-nightly.20261027.3770"; exit 1; }
+          [[ -n "$SOURCE_TOKEN" ]] || { echo "::error::secret T3CODE_ZH_RELEASE_TOKEN is not set"; exit 1; }
           echo "V=${TAG#v}" >> "$GITHUB_ENV"
           if [[ "$PUBLISH" == true ]]; then
-            repo=jieyuexing/t3code-cn rel="cn-v${TAG#v}"
-            head=$(gh api "repos/$repo/commits/main" -q .sha)
-            [[ "$head" == "$COMMIT" ]] || { echo "::error::commit must equal origin/main ($head) to publish"; exit 1; }
-            if gh api "repos/$repo/releases/tags/$rel" --silent 2>/dev/null; then
+            rel="cn-v${TAG#v}"
+            head=$(GH_TOKEN="$SOURCE_TOKEN" gh api repos/jieyuexing/t3code-cn/commits/main -q .sha)
+            [[ "$head" == "$COMMIT" ]] || { echo "::error::commit must equal the fork's main ($head) to publish"; exit 1; }
+            if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$rel" --silent 2>/dev/null; then
               echo "::error::$rel is already published; published releases are immutable"; exit 1
             fi
-            if tagged=$(gh api "repos/$repo/commits/$rel" -q .sha 2>/dev/null); then
-              [[ "$tagged" == "$COMMIT" ]] || { echo "::error::$rel already points to $tagged"; exit 1; }
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$rel" --silent 2>/dev/null; then
+              echo "::error::$rel is already tagged here; choose an unused cn-vV-rN"; exit 1
             fi
           fi
 
       # Plain git: actions/checkout's auth cleanup runs `git submodule foreach`, which fails on the
       # fork's vendored .repos gitlinks that have no .gitmodules entry. autocrlf stays off so the
-      # source identity hash matches across hosts.
+      # source identity hash matches across hosts. A full fetch, not a partial clone: later steps
+      # run dependency code without the token, so nothing may be fetched lazily from the fork.
       - &checkout
         name: Check out fork commit
+        env:
+          SOURCE_TOKEN: ${{ secrets.T3CODE_ZH_RELEASE_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           git config --global core.autocrlf false
           git config --global core.longpaths true
           git init -q .
           git remote add origin https://github.com/jieyuexing/t3code-cn.git
-          git fetch --no-tags --filter=blob:none origin "$COMMIT"
+          git -c credential.helper= -c credential.helper="$SOURCE_HELPER" fetch --no-tags origin "$COMMIT"
           git checkout -q --detach "$COMMIT"
+          if git config --local --get-regexp '^(http\..*\.extraheader|credential\..*|url\..*\.insteadof|remote\..*\.promisor|extensions\.partialclone)$'; then
+            echo "::error::credentials or a lazy-fetch remote were left in .git/config"; exit 1
+          fi
           git log -1 --format='%H %s'
 
       # The fork only pushes main and cn-v* tags; the version comes from the upstream nightly tag.
@@ -222,13 +234,13 @@ jobs:
           retention-days: 1
 
   # release-desktop-cn.mjs is the only publisher: it re-checks every candidate and receipt against
-  # this clean checkout and origin/main before any GitHub write.
+  # this clean checkout and the fork's main before publishing the Release here.
   publish:
     needs: [dmg, archives, windows-smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: read
+      contents: write
       actions: write
     steps:
       - *validate
@@ -244,11 +256,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/suite
 
+      # No dependency install in this job: the publisher is node built-ins plus git and gh, so its
+      # `git ls-remote origin` may read the private fork through SOURCE_HELPER.
       - name: Publish Release
         env:
           PUBLISH: ${{ inputs.publish }}
-          RELEASE_TOKEN: ${{ secrets.T3CODE_ZH_RELEASE_TOKEN }}
-          READ_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TOKEN: ${{ secrets.T3CODE_ZH_RELEASE_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           s="$RUNNER_TEMP/suite"
           cat > "$s/suite.json" <<JSON
@@ -262,15 +277,11 @@ jobs:
             ]
           }
           JSON
-          if [[ "$PUBLISH" == true ]]; then
-            [[ -n "$RELEASE_TOKEN" ]] || { echo "::error::secret T3CODE_ZH_RELEASE_TOKEN is not set"; exit 1; }
-            export GH_TOKEN="$RELEASE_TOKEN"
-            mode=()
-          else
-            export GH_TOKEN="$READ_TOKEN"
-            mode=(--dry-run)
-          fi
+          mode=()
+          [[ "$PUBLISH" == true ]] || mode=(--dry-run)
           export TMPDIR="$RUNNER_TEMP" TMP="$RUNNER_TEMP" TEMP="$RUNNER_TEMP"
+          export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= \
+            GIT_CONFIG_KEY_1=credential.helper GIT_CONFIG_VALUE_1="$SOURCE_HELPER"
           node scripts/release-desktop-cn.mjs --suite "$s/suite.json" "${mode[@]}"
 
       # Release assets do not count toward Actions storage; drop the intermediates once published.
