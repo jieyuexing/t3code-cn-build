@@ -29,7 +29,9 @@ env:
   COMMIT: ${{ inputs.commit }}
   TAG: ${{ inputs.nightly_tag }}
   # The fork is private. Its read token (secret T3CODE_ZH_RELEASE_TOKEN) reaches git only through
-  # this helper, and only in steps that set SOURCE_TOKEN; those steps run no dependency code.
+  # this helper, scoped to SOURCE_URL and sent up front (proactiveAuth, so a bad token fails even
+  # while the fork is public), and only in steps that set SOURCE_TOKEN; those run no dependency code.
+  SOURCE_URL: https://github.com/jieyuexing/t3code-cn.git
   SOURCE_HELPER: '!f() { test "$1" = get || return 0; printf "username=x-access-token\npassword=%s\n" "$SOURCE_TOKEN"; }; f'
 
 jobs:
@@ -76,8 +78,10 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.longpaths true
           git init -q .
-          git remote add origin https://github.com/jieyuexing/t3code-cn.git
-          git -c credential.helper= -c credential.helper="$SOURCE_HELPER" fetch --no-tags origin "$COMMIT"
+          git remote add origin "$SOURCE_URL"
+          git --version
+          git -c credential.helper= -c "credential.$SOURCE_URL.helper=$SOURCE_HELPER" \
+            -c "http.$SOURCE_URL.proactiveAuth=basic" fetch --no-tags origin "$COMMIT"
           git checkout -q --detach "$COMMIT"
           if git config --local --get-regexp '^(http\..*\.extraheader|credential\..*|url\..*\.insteadof|remote\..*\.promisor|extensions\.partialclone)$'; then
             echo "::error::credentials or a lazy-fetch remote were left in .git/config"; exit 1
@@ -280,8 +284,9 @@ jobs:
           mode=()
           [[ "$PUBLISH" == true ]] || mode=(--dry-run)
           export TMPDIR="$RUNNER_TEMP" TMP="$RUNNER_TEMP" TEMP="$RUNNER_TEMP"
-          export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= \
-            GIT_CONFIG_KEY_1=credential.helper GIT_CONFIG_VALUE_1="$SOURCE_HELPER"
+          export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= \
+            GIT_CONFIG_KEY_1="credential.$SOURCE_URL.helper" GIT_CONFIG_VALUE_1="$SOURCE_HELPER" \
+            GIT_CONFIG_KEY_2="http.$SOURCE_URL.proactiveAuth" GIT_CONFIG_VALUE_2=basic
           node scripts/release-desktop-cn.mjs --suite "$s/suite.json" "${mode[@]}"
 
       # Release assets do not count toward Actions storage; drop the intermediates once published.
