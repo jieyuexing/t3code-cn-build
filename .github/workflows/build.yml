@@ -32,7 +32,8 @@ env:
   # this helper, scoped to SOURCE_URL and sent up front (proactiveAuth, so a bad token fails even
   # while the fork is public), and only in steps that set SOURCE_TOKEN; those run no dependency code.
   SOURCE_URL: https://github.com/jieyuexing/t3code-cn.git
-  SOURCE_HELPER: '!f() { test "$1" = get || return 0; printf "username=x-access-token\npassword=%s\n" "$SOURCE_TOKEN"; }; f'
+  # No backslashes: Git for Windows rewrites them in -c values, which broke a printf "\n" helper.
+  SOURCE_HELPER: '!f() { test "$1" = get || return 0; echo username=x-access-token; echo "password=$SOURCE_TOKEN"; }; f'
 
 jobs:
   dmg:
