@@ -158,7 +158,9 @@ jobs:
       - *install
 
       - name: Install patchelf and bsdtar
-        run: sudo apt-get install -y -q patchelf libarchive-tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q patchelf libarchive-tools
 
       - name: Download upstream release templates
         env:
