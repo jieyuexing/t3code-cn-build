@@ -1,4 +1,6 @@
 name: build
+# t3-cn-sync-decide skips runs titled 试运行 when it looks up the last Release build.
+run-name: "${{ inputs.publish && '发布' || '试运行' }} ${{ inputs.nightly_tag }}"
 
 on:
   workflow_dispatch:
